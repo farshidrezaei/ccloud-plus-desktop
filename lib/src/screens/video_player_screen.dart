@@ -58,11 +58,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   String? _errorMessage;
   bool _isLoading = true;
+  bool _userPaused = false;
+  bool _isReconnecting = false;
+  int _reconnectAttempts = 0;
+  static const int _maxReconnectAttempts = 12;
+  Duration _lastKnownPosition = Duration.zero;
+  Duration? _pendingSeekPosition;
   StreamSubscription? _errorSub;
   StreamSubscription? _bufferingSub;
+  StreamSubscription? _playingSub;
   StreamSubscription? _positionSub;
   StreamSubscription? _completedSub;
   Timer? _loadTimeoutTimer;
+  Timer? _reconnectTimer;
   Timer? _progressSaveTimer;
   bool _hasSeekedInitial = false;
   bool _isDocking = false;
@@ -115,11 +123,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       } catch (_) {}
 
       final settings = Provider.of<AppSettingsProvider>(context, listen: false);
-      // High-performance streaming configuration with sane 64MB RAM buffer
+      // High-performance streaming configuration with 128MB RAM buffer
       _player = Player(
         configuration: const PlayerConfiguration(
           logLevel: MPVLogLevel.warn,
-          bufferSize: 64 * 1024 * 1024,
+          bufferSize: 128 * 1024 * 1024,
         ),
       );
       _videoController = VideoController(
@@ -146,10 +154,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _errorSub = _player.stream.error.listen((err) {
       if (mounted && !_isDisposed && err.isNotEmpty) {
         _loadTimeoutTimer?.cancel();
+        if (!_userPaused &&
+            _lastKnownPosition > Duration.zero &&
+            _reconnectAttempts < _maxReconnectAttempts) {
+          _scheduleReconnect();
+          return;
+        }
+        _reconnectTimer?.cancel();
         setState(() {
           _errorMessage =
               'ارتباط با سرور پخش قطع شد. سرورهای محتوای ایرانی در صورت فعال بودن فیلترشکن ارتباط را مسدود می‌کنند. VPN را در حالت Bypass Iran قرار دهید یا ویدیو را در VLC باز کنید.';
           _isLoading = false;
+          _isReconnecting = false;
         });
       }
     });
@@ -160,15 +176,69 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           if (buffering) {
             _isLoading = true;
             _showControls = true;
-          } else if (_player.state.position > Duration.zero) {
+          } else if (_player.state.position > Duration.zero ||
+              _lastKnownPosition > Duration.zero) {
             _isLoading = false;
+            _isReconnecting = false;
             _startHideTimer();
           }
+        });
+        if (!buffering &&
+            !_userPaused &&
+            !_player.state.playing &&
+            !_player.state.completed &&
+            _errorMessage == null) {
+          try {
+            _player.play();
+          } catch (_) {}
+        }
+      }
+    });
+
+    _playingSub = _player.stream.playing.listen((playing) {
+      if (!mounted || _isDisposed) return;
+      if (playing) {
+        if (_isReconnecting || _reconnectAttempts > 0) {
+          setState(() {
+            _isReconnecting = false;
+            _isLoading = false;
+            _reconnectAttempts = 0;
+          });
+        }
+      } else if (!_userPaused &&
+          !_player.state.completed &&
+          _errorMessage == null &&
+          _lastKnownPosition > Duration.zero) {
+        setState(() {
+          _isLoading = true;
+          _showControls = true;
+        });
+        Future.delayed(const Duration(seconds: 2), () {
+          if (!mounted ||
+              _isDisposed ||
+              _userPaused ||
+              _player.state.playing ||
+              _player.state.completed ||
+              _errorMessage != null) {
+            return;
+          }
+          if (_player.state.buffering) return;
+          try {
+            _player.play();
+          } catch (_) {}
         });
       }
     });
 
     _positionSub = _player.stream.position.listen((pos) {
+      if (_pendingSeekPosition != null &&
+          _player.state.duration > Duration.zero) {
+        final target = _pendingSeekPosition!;
+        _pendingSeekPosition = null;
+        try {
+          _player.seek(target);
+        } catch (_) {}
+      }
       if (!_hasSeekedInitial &&
           widget.startPositionMs != null &&
           widget.startPositionMs! > 0 &&
@@ -178,12 +248,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           _player.seek(Duration(milliseconds: widget.startPositionMs!));
         } catch (_) {}
       }
-      if (mounted && !_isDisposed && pos > Duration.zero && _isLoading) {
+      if (pos > Duration.zero) {
+        _lastKnownPosition = pos;
+      }
+      if (mounted &&
+          !_isDisposed &&
+          pos > Duration.zero &&
+          (_isLoading || _isReconnecting || _errorMessage != null)) {
         setState(() {
           _isLoading = false;
+          _isReconnecting = false;
+          _reconnectAttempts = 0;
           _errorMessage = null;
         });
         _loadTimeoutTimer?.cancel();
+        _reconnectTimer?.cancel();
         _startHideTimer();
       }
 
@@ -200,7 +279,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
     _completedSub = _player.stream.completed.listen((completed) {
       if (mounted && !_isDisposed && completed) {
+        final dur = _player.state.duration;
+        final pos = _player.state.position;
+        if (dur > Duration.zero &&
+            pos < dur - const Duration(seconds: 5) &&
+            !_userPaused &&
+            _reconnectAttempts < _maxReconnectAttempts) {
+          _lastKnownPosition = pos;
+          _scheduleReconnect();
+          return;
+        }
         if (_sleepAtEpisodeEnd) {
+          _userPaused = true;
           _player.pause();
           setState(() {
             _sleepAtEpisodeEnd = false;
@@ -272,24 +362,68 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
-  Future<void> _startPlayback() async {
+  void _scheduleReconnect() {
+    if (_isDisposed || _userPaused) return;
+    if (_reconnectTimer?.isActive ?? false) return;
+
+    _reconnectAttempts++;
+    if (_reconnectAttempts > _maxReconnectAttempts) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isReconnecting = false;
+          _errorMessage =
+              'اتصال با سرور پخش قطع شد و تلاش مجدد ناموفق بود. لطفاً اتصال اینترنت خود را بررسی کنید.';
+        });
+      }
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _isLoading = true;
+        _isReconnecting = true;
+        _errorMessage = null;
+        _showControls = true;
+      });
+    }
+
+    final delay = Duration(seconds: _reconnectAttempts <= 2 ? 2 : 4);
+    _reconnectTimer = Timer(delay, () {
+      if (!mounted || _isDisposed || _userPaused) return;
+      _pendingSeekPosition = _lastKnownPosition;
+      _startPlayback(isReconnect: true);
+    });
+  }
+
+  Future<void> _startPlayback({bool isReconnect = false}) async {
     if (_isDisposed) return;
 
     final trimmedUrl = widget.videoUrl.trim();
     if (trimmedUrl.isEmpty) {
       setState(() {
         _isLoading = false;
+        _isReconnecting = false;
         _errorMessage = 'آدرس ویدیو یافت نشد یا نامعتبر است.';
       });
       return;
     }
 
+    if (!isReconnect) {
+      _reconnectAttempts = 0;
+      _lastKnownPosition = Duration.zero;
+      _pendingSeekPosition = null;
+      _userPaused = false;
+    }
+
     setState(() {
       _isLoading = true;
+      _isReconnecting = isReconnect;
       _errorMessage = null;
     });
 
     _loadTimeoutTimer?.cancel();
+    _reconnectTimer?.cancel();
 
     // Reset previous stream before attempting new playback
     try {
@@ -303,42 +437,54 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (mounted &&
           !_isDisposed &&
           _isLoading &&
-          _player.state.position == Duration.zero) {
+          (_player.state.position == Duration.zero || isReconnect)) {
         try {
           await _player.stop();
         } catch (_) {}
-        if (mounted && !_isDisposed) {
-          setState(() {
-            _errorMessage =
-                'زمان پاسخگویی سرور پخش به پایان رسید. اگر فیلترشکن شما روشن است، لطفاً آن را روی Bypass Iran قرار دهید یا ویدیو را در VLC پخش کنید.';
-            _isLoading = false;
-          });
+        if (!mounted || _isDisposed) return;
+        if (!_userPaused &&
+            (_lastKnownPosition > Duration.zero || isReconnect) &&
+            _reconnectAttempts < _maxReconnectAttempts) {
+          _scheduleReconnect();
+          return;
         }
+        setState(() {
+          _errorMessage =
+              'زمان پاسخگویی سرور پخش به پایان رسید. اگر فیلترشکن شما روشن است، لطفاً آن را روی Bypass Iran قرار دهید یا ویدیو را در VLC پخش کنید.';
+          _isLoading = false;
+          _isReconnecting = false;
+        });
       }
     });
 
     try {
       final settings = Provider.of<AppSettingsProvider>(context, listen: false);
       final platform = _player.platform as dynamic;
-      // High-performance streaming & sane caching options for MPV
+      // High-performance streaming, auto-reconnect, and 128MB RAM cache for MPV
       await platform?.setProperty('hwdec', settings.hwdec);
       await platform?.setProperty('network-timeout', '15');
+      await platform?.setProperty(
+        'stream-lavf-o',
+        'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,reconnect_on_network_error=1',
+      );
       await platform?.setProperty('tls-verify', 'no');
       await platform?.setProperty('ytdl', 'no');
       await platform?.setProperty('cache', 'yes');
-      await platform?.setProperty('cache-secs', '60');
+      await platform?.setProperty('cache-secs', '300');
+      await platform?.setProperty('cache-pause', 'yes');
+      await platform?.setProperty('cache-pause-wait', '2');
       await platform?.setProperty(
         'demuxer-max-bytes',
-        '67108864',
-      ); // 64 MiB RAM buffer ahead
+        '134217728',
+      ); // 128 MiB RAM buffer ahead
       await platform?.setProperty(
         'demuxer-max-back-bytes',
-        '20971520',
-      ); // 20 MiB RAM buffer behind for instant rewind
+        '33554432',
+      ); // 32 MiB RAM buffer behind for instant rewind
       await platform?.setProperty(
         'demuxer-readahead-secs',
-        '60',
-      ); // 1 min readahead
+        '180',
+      ); // 3 min readahead
       await platform?.setProperty('demuxer-lavf-buffersize', '524288');
       await platform?.setProperty('demuxer-hysteresis-secs', '5');
       await platform?.setProperty('force-seekable', 'yes');
@@ -366,9 +512,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         try {
           await _player.stop();
         } catch (_) {}
+        if (!_userPaused &&
+            (_lastKnownPosition > Duration.zero || isReconnect) &&
+            _reconnectAttempts < _maxReconnectAttempts) {
+          _scheduleReconnect();
+          return;
+        }
         setState(() {
           _errorMessage = 'عدم امکان پخش استریم: $e';
           _isLoading = false;
+          _isReconnecting = false;
         });
       }
       return;
@@ -382,8 +535,45 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   void _applySubtitleSettings(AppSettingsProvider settings) {
     try {
+      final platform = _player.platform as dynamic;
+      final codepage = settings.subtitleEncoding.toLowerCase().contains('1256')
+          ? 'cp1256'
+          : 'utf8';
+      platform?.setProperty('sub-codepage', codepage);
       _player.setSubtitleTrack(SubtitleTrack.auto());
     } catch (_) {}
+  }
+
+  SubtitleViewConfiguration _buildSubtitleConfig(AppSettingsProvider settings) {
+    final isTransparentBg =
+        settings.subtitleBackground == SubtitleBackground.transparent;
+    return SubtitleViewConfiguration(
+      style: TextStyle(
+        height: 1.45,
+        fontFamily: settings.subtitleFontFamily == 'Vazirmatn'
+            ? GoogleFonts.vazirmatn().fontFamily
+            : settings.subtitleFontFamily,
+        fontSize: settings.subtitleFontSize * 1.45,
+        fontWeight: FontWeight.w600,
+        color: settings.subtitleColor.color,
+        backgroundColor: settings.subtitleBackground.color,
+        shadows: isTransparentBg
+            ? const [
+                Shadow(
+                  color: Colors.black,
+                  blurRadius: 4,
+                  offset: Offset(1, 1),
+                ),
+                Shadow(
+                  color: Colors.black,
+                  blurRadius: 4,
+                  offset: Offset(-1, -1),
+                ),
+              ]
+            : null,
+      ),
+      padding: const EdgeInsets.fromLTRB(24.0, 0.0, 24.0, 32.0),
+    );
   }
 
   @override
@@ -428,8 +618,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _saveCurrentWatchProgress();
     _hideTimer?.cancel();
     _loadTimeoutTimer?.cancel();
+    _reconnectTimer?.cancel();
     _errorSub?.cancel();
     _bufferingSub?.cancel();
+    _playingSub?.cancel();
     _positionSub?.cancel();
     _completedSub?.cancel();
     _focusNode.dispose();
@@ -505,7 +697,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   void _togglePlayPause() {
+    if (_isReconnecting) {
+      _reconnectTimer?.cancel();
+      setState(() {
+        _isReconnecting = false;
+        _isLoading = false;
+        _userPaused = true;
+      });
+      try {
+        _player.pause();
+      } catch (_) {}
+      _onUserInteraction();
+      return;
+    }
     if (_isLoading) return;
+    _userPaused = _player.state.playing;
     _player.playOrPause();
     _onUserInteraction();
   }
@@ -715,6 +921,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
     _sleepTimer = Timer(Duration(minutes: minutes), () {
       if (mounted && !_isDisposed) {
+        _userPaused = true;
         _player.pause();
         setState(() {
           _sleepTimerRemainingMinutes = null;
@@ -742,7 +949,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void _showSleepTimerDialog() {
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF141620),
+      backgroundColor: AppColors.surfaceCard,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
@@ -883,14 +1090,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           color: isSelected
               ? AppColors.brandRed
               : isCancel
-              ? Colors.redAccent.withValues(alpha: 0.15)
+              ? AppColors.brandRed.withValues(alpha: 0.15)
               : AppColors.surfaceCard,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: isSelected
                 ? AppColors.brandRed
                 : isCancel
-                ? Colors.redAccent.withValues(alpha: 0.5)
+                ? AppColors.brandRed.withValues(alpha: 0.5)
                 : AppColors.glassBorder,
             width: 1,
           ),
@@ -905,7 +1112,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 color: isSelected
                     ? Colors.white
                     : isCancel
-                    ? Colors.redAccent
+                    ? AppColors.brandRed
                     : Colors.white70,
               ),
               const SizedBox(width: 6),
@@ -916,7 +1123,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 color: isSelected
                     ? Colors.white
                     : isCancel
-                    ? Colors.redAccent
+                    ? AppColors.brandRed
                     : Colors.white,
                 fontSize: 13,
                 fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
@@ -989,6 +1196,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                     controller: _videoController,
                     fit: _videoFit,
                     controls: NoVideoControls,
+                    subtitleViewConfiguration: _buildSubtitleConfig(settings),
                   ),
                 ),
 
@@ -1248,44 +1456,78 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                   stream: _player.stream.playing,
                                   builder: (context, snapshot) {
                                     final isPlaying = snapshot.data ?? false;
-                                    return Container(
-                                      width: 68,
-                                      height: 68,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: AppColors.brandRed.withValues(
-                                          alpha: 0.95,
+                                    return Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 68,
+                                          height: 68,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: AppColors.brandRed
+                                                .withValues(alpha: 0.95),
+                                            boxShadow: const [
+                                              BoxShadow(
+                                                color: AppColors.brandRedGlow,
+                                                blurRadius: 20,
+                                                spreadRadius: 2,
+                                              ),
+                                            ],
+                                          ),
+                                          child:
+                                              _isLoading &&
+                                                  _errorMessage == null
+                                              ? const Center(
+                                                  child: SizedBox(
+                                                    width: 32,
+                                                    height: 32,
+                                                    child:
+                                                        CircularProgressIndicator(
+                                                          strokeWidth: 3,
+                                                          color: Colors.white,
+                                                        ),
+                                                  ),
+                                                )
+                                              : IconButton(
+                                                  iconSize: 46,
+                                                  icon: Icon(
+                                                    isPlaying
+                                                        ? Icons.pause_rounded
+                                                        : Icons
+                                                              .play_arrow_rounded,
+                                                    color: Colors.white,
+                                                  ),
+                                                  onPressed: _togglePlayPause,
+                                                ),
                                         ),
-                                        boxShadow: const [
-                                          BoxShadow(
-                                            color: AppColors.brandRedGlow,
-                                            blurRadius: 20,
-                                            spreadRadius: 2,
+                                        if (_isReconnecting &&
+                                            _errorMessage == null) ...[
+                                          const SizedBox(height: 12),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 6,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: AppColors.surfaceCard
+                                                  .withValues(alpha: 0.9),
+                                              borderRadius:
+                                                  BorderRadius.circular(20),
+                                              border: Border.all(
+                                                color: AppColors.glassBorder,
+                                              ),
+                                            ),
+                                            child: Text(
+                                              'در حال اتصال مجدد ($_reconnectAttempts/$_maxReconnectAttempts)...',
+                                              style: GoogleFonts.vazirmatn(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
                                           ),
                                         ],
-                                      ),
-                                      child: _isLoading && _errorMessage == null
-                                          ? const Center(
-                                              child: SizedBox(
-                                                width: 32,
-                                                height: 32,
-                                                child:
-                                                    CircularProgressIndicator(
-                                                      strokeWidth: 3,
-                                                      color: Colors.white,
-                                                    ),
-                                              ),
-                                            )
-                                          : IconButton(
-                                              iconSize: 46,
-                                              icon: Icon(
-                                                isPlaying
-                                                    ? Icons.pause_rounded
-                                                    : Icons.play_arrow_rounded,
-                                                color: Colors.white,
-                                              ),
-                                              onPressed: _togglePlayPause,
-                                            ),
+                                      ],
                                     );
                                   },
                                 ),
@@ -1415,6 +1657,59 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                                 fontSize: 13,
                                               ),
                                             ),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                    const SizedBox(width: 8),
+
+                                    // Cached / Buffered Ahead Badge
+                                    StreamBuilder<Duration>(
+                                      stream: _player.stream.buffer,
+                                      builder: (context, bufSnap) {
+                                        final buffer =
+                                            bufSnap.data ??
+                                            _player.state.buffer;
+                                        final pos = _player.state.position;
+                                        final ahead = buffer > pos
+                                            ? buffer - pos
+                                            : Duration.zero;
+                                        return Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: AppColors.surfacePill
+                                                .withValues(alpha: 0.85),
+                                            borderRadius: BorderRadius.circular(
+                                              6,
+                                            ),
+                                            border: Border.all(
+                                              color: AppColors.glassBorder,
+                                              width: 0.8,
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                Icons.cached_rounded,
+                                                size: 13,
+                                                color: _isLoading
+                                                    ? AppColors.brandRed
+                                                    : AppColors.textSecondary,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                'کش +${_formatDuration(ahead)}',
+                                                style: GoogleFonts.spaceMono(
+                                                  color:
+                                                      AppColors.textSecondary,
+                                                  fontSize: 11,
+                                                ),
+                                              ),
+                                            ],
                                           ),
                                         );
                                       },
@@ -1658,7 +1953,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                         vertical: 14,
                       ),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF13151F).withValues(alpha: 0.95),
+                        color: AppColors.surfaceCard.withValues(alpha: 0.95),
                         borderRadius: BorderRadius.circular(16),
                         border: Border.all(
                           color: AppColors.brandRed.withValues(alpha: 0.6),
@@ -1761,9 +2056,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       margin: const EdgeInsets.symmetric(horizontal: 24),
                       padding: const EdgeInsets.all(24),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF161822).withValues(alpha: 0.95),
+                        color: AppColors.surfaceCard.withValues(alpha: 0.95),
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Colors.white12),
+                        border: Border.all(color: AppColors.glassBorder),
                         boxShadow: const [
                           BoxShadow(
                             color: Colors.black87,
@@ -1777,7 +2072,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                         children: [
                           const Icon(
                             Icons.wifi_off_rounded,
-                            color: Color(0xFFE11D48),
+                            color: AppColors.brandRed,
                             size: 52,
                           ),
                           const SizedBox(height: 16),
@@ -1812,7 +2107,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                   ),
                                 ),
                                 style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xFFE11D48),
+                                  backgroundColor: AppColors.brandRed,
                                   foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 18,
@@ -1865,7 +2160,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void _showTrackSelectionDialog() {
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF141620),
+      backgroundColor: AppColors.surfaceCard,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -2149,7 +2444,94 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           );
                         }).toList(),
                       ),
+                      const SizedBox(height: 24),
                     ],
+
+                    // Section 4: Subtitle Appearance (Live + Persisted)
+                    Consumer<AppSettingsProvider>(
+                      builder: (context, subSettings, _) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'ظاهر زیرنویس (اندازه: ${subSettings.subtitleFontSize.toInt()}px):',
+                              style: GoogleFonts.vazirmatn(
+                                color: Colors.white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Slider(
+                              min: 14.0,
+                              max: 36.0,
+                              divisions: 22,
+                              value: subSettings.subtitleFontSize.clamp(
+                                14.0,
+                                36.0,
+                              ),
+                              activeColor: AppColors.brandRed,
+                              inactiveColor: Colors.white24,
+                              onChanged: (val) =>
+                                  subSettings.setSubtitleFontSize(val),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: SubtitleColor.values.map((col) {
+                                final isSelected =
+                                    subSettings.subtitleColor == col;
+                                return ChoiceChip(
+                                  avatar: CircleAvatar(
+                                    backgroundColor: col.color,
+                                    radius: 7,
+                                  ),
+                                  label: Text(
+                                    col.label,
+                                    style: GoogleFonts.vazirmatn(
+                                      color: isSelected
+                                          ? Colors.white
+                                          : Colors.white70,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                  selected: isSelected,
+                                  selectedColor: AppColors.brandRed,
+                                  backgroundColor: AppColors.surfacePill,
+                                  onSelected: (_) =>
+                                      subSettings.setSubtitleColor(col),
+                                );
+                              }).toList(),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: SubtitleBackground.values.map((bg) {
+                                final isSelected =
+                                    subSettings.subtitleBackground == bg;
+                                return ChoiceChip(
+                                  label: Text(
+                                    bg.label,
+                                    style: GoogleFonts.vazirmatn(
+                                      color: isSelected
+                                          ? Colors.white
+                                          : Colors.white70,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                  selected: isSelected,
+                                  selectedColor: AppColors.brandRed,
+                                  backgroundColor: AppColors.surfacePill,
+                                  onSelected: (_) =>
+                                      subSettings.setSubtitleBackground(bg),
+                                );
+                              }).toList(),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
                   ],
                 ),
               ),
