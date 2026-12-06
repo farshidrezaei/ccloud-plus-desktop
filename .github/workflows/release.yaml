@@ -210,7 +210,7 @@ jobs:
           cp linux/assets/256x256.png AppDir/ccloud_plus.png
           cp linux/assets/256x256.png AppDir/.DirIcon
 
-          printf '#!/bin/bash\nSELF=$(readlink -f "$0")\nHERE=${SELF%%/*}\nexport PATH="${HERE}/usr/bin/:${PATH}"\nexport LD_LIBRARY_PATH="${HERE}/usr/lib/:${HERE}/usr/bin/lib/:${LD_LIBRARY_PATH}"\nexec "${HERE}/usr/bin/ccloud_plus" "$@"\n' > AppDir/AppRun
+          printf '#!/bin/bash\nSELF=$(readlink -f "$0")\nHERE=${SELF%%/*}\nexport PATH="${HERE}/usr/bin/:${PATH}"\nexport LD_LIBRARY_PATH="${HERE}/usr/lib/:${HERE}/usr/bin/lib/:${LD_LIBRARY_PATH}"\nfor gcc_lib in /usr/lib/libgcc_s.so.1 /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 /lib64/libgcc_s.so.1 /lib/x86_64-linux-gnu/libgcc_s.so.1; do\n  if [ -f "$gcc_lib" ]; then\n    export LD_PRELOAD="${gcc_lib}${LD_PRELOAD:+:$LD_PRELOAD}"\n    break\n  fi\ndone\nexec "${HERE}/usr/bin/ccloud_plus" "$@"\n' > AppDir/AppRun
           chmod +x AppDir/AppRun
 
           wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage

@@ -1,5 +1,5 @@
 #define MyAppName "CCloud+"
-#define MyAppVersion "2.2.1"
+#define MyAppVersion "2.2.2"
 #define MyAppPublisher "Farshid Rezaei"
 #define MyAppURL "https://github.com/farshidrezaei/ccloud-plus-desktop"
 #define MyAppExeName "ccloud_plus.exe"
